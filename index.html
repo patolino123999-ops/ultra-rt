@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Ultra RT — controle o seu tablet pelo celular</title>
+<link rel="icon" href="icone.png" />
+<style>
+  :root{ --neon:#46ff82; --green:#3cf078; --bg:#05100a; --card:#0b1810; --text:#d2ffdc; --muted:#78aa87; }
+  *{ box-sizing:border-box; }
+  body{
+    margin:0; background:radial-gradient(900px 500px at 50% -5%, #0d2616 0%, #061108 55%, #020603 100%);
+    color:var(--text); font-family:"Segoe UI",system-ui,Arial,sans-serif; min-height:100vh;
+    display:flex; flex-direction:column; align-items:center; padding:18px; text-align:center;
+  }
+  .wrap{ width:100%; max-width:520px; }
+  .hero{ width:100%; border-radius:18px; border:2px solid rgba(60,240,120,.35); box-shadow:0 0 30px rgba(60,240,120,.25); }
+  .term{ font-family:"Courier New",monospace; color:var(--neon); font-size:14px; letter-spacing:1px; margin:16px 0 4px; opacity:.9; }
+  h1{ font-size:30px; margin:4px 0 2px; color:#eafff0; text-shadow:0 0 14px rgba(70,255,130,.5); }
+  .slogan{ color:var(--neon); font-family:"Courier New",monospace; margin:0 0 18px; }
+  .btn{
+    display:block; width:100%; padding:20px; margin:10px 0; border-radius:16px;
+    background:linear-gradient(#0f2616,#071610); border:2px solid var(--green);
+    color:#b7ffcf; font-size:21px; font-weight:bold; text-decoration:none;
+    box-shadow:0 0 20px rgba(60,240,120,.35); transition:transform .08s ease, box-shadow .2s ease;
+  }
+  .btn:hover{ transform:translateY(-2px); box-shadow:0 0 30px rgba(60,240,120,.6); }
+  .btn small{ display:block; font-size:13px; font-weight:normal; color:var(--muted); margin-top:4px; }
+  .card{ background:var(--card); border:2px solid rgba(60,240,120,.4); border-radius:16px; padding:16px 18px; margin:14px 0; text-align:left; }
+  .card h2{ color:var(--neon); font-size:16px; margin:0 0 8px; font-family:"Courier New",monospace; }
+  .card p, .card li{ color:var(--text); font-size:15px; line-height:1.5; }
+  .card ol{ padding-left:20px; margin:6px 0; }
+  .warn{ border-color:rgba(240,210,70,.5); }
+  .warn h2{ color:#f0d246; }
+  .foot{ color:var(--muted); font-family:"Courier New",monospace; font-size:12px; margin:22px 0 8px; }
+  a.link{ color:var(--neon); }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <img class="hero" src="hero.png" alt="Ultra RT" />
+    <div class="term">&gt; ACESSO LIBERADO.</div>
+    <h1>ULTRA RT</h1>
+    <p class="slogan">&gt; Veja e controle o SEU tablet pelo celular &lt;</p>
+
+    <a class="btn" href="UltraRT.apk" download>
+      ⬇ BAIXAR O APP (Android)
+      <small>Instale no tablet e no celular — o mesmo arquivo</small>
+    </a>
+
+    <div class="card">
+      <h2>&gt; O que é</h2>
+      <p>O Ultra RT mostra a tela do <b>seu</b> tablet Android no seu celular e deixa você tocar, arrastar e digitar nele de longe, por internet. É o mesmo app nos dois aparelhos.</p>
+    </div>
+
+    <div class="card">
+      <h2>&gt; Como usar</h2>
+      <ol>
+        <li>Instale o app no <b>tablet</b> e no <b>celular</b>.</li>
+        <li>No tablet: toque em <b>ESTE É O TABLET</b>, dê as permissões e <b>LIGUE</b> o compartilhamento.</li>
+        <li>O tablet mostra um <b>código</b> e uma <b>senha</b>.</li>
+        <li>No celular: toque em <b>ESTE É O CELULAR</b>, digite o código e a senha e toque em <b>RESGATAR CÓDIGO</b>.</li>
+      </ol>
+      <p>Pronto: a tela do tablet aparece no celular.</p>
+    </div>
+
+    <div class="card warn">
+      <h2>&gt; Importante</h2>
+      <p>Só funciona com aparelhos que são <b>seus</b> (ou que você tem permissão para usar): o controle só abre com o código e a senha que aparecem <b>na tela do próprio tablet</b>, e enquanto o tablet está ligado fica um aviso fixo nas notificações dele. Não serve para acessar o aparelho de outra pessoa escondido.</p>
+    </div>
+
+    <div class="card">
+      <h2>&gt; Instalar um APK (fora da Play Store)</h2>
+      <p>Ao abrir o arquivo, o Android pode pedir para <b>permitir instalar deste app/navegador</b>. É só permitir e tocar em <b>Instalar</b>.</p>
+    </div>
+
+    <div class="foot">[ SYSTEM ONLINE ] &nbsp; U L T R A &nbsp; R T</div>
+  </div>
+</body>
+</html>

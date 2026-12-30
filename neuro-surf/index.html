@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>NEURAL SURF</title>
+<style>
+  *{ box-sizing:border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent; -webkit-user-select:none; user-select:none; }
+  html,body{ height:100%; background:#060a16; overflow:hidden; font-family:"Segoe UI",system-ui,Arial,sans-serif; }
+  #game{ position:fixed; inset:0; width:100%; height:100%; display:block; touch-action:none; }
+  video{ position:fixed; width:2px; height:2px; opacity:0; pointer-events:none; }
+  #hud{ position:fixed; top:8px; left:0; right:0; text-align:center; color:#fff; font-weight:800;
+    font-size:21px; text-shadow:0 2px 6px rgba(0,0,0,.6); letter-spacing:1px; pointer-events:none; }
+  #hud .coins{ color:#ffd23f; }
+  .screen{ position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center;
+    text-align:center; color:#fff; padding:24px; background:rgba(6,10,22,.62); backdrop-filter:blur(2px); z-index:5; }
+  .screen h1{ font-size:40px; letter-spacing:3px; margin-bottom:4px;
+    background:linear-gradient(90deg,#ff3b57,#36dfff,#8affc1); -webkit-background-clip:text; background-clip:text; color:transparent;
+    text-shadow:0 0 22px rgba(54,223,255,.4); }
+  .screen p{ color:#bcd2e8; margin:5px 0; font-size:15px; max-width:360px; line-height:1.5; }
+  .big{ font-size:56px; margin:6px 0; }
+  .btn{ margin-top:16px; padding:16px 34px; font-size:20px; font-weight:800; border:none; border-radius:40px;
+    background:linear-gradient(#36dfff,#1f9fd0); color:#04233a; box-shadow:0 8px 20px rgba(45,160,224,.5); cursor:pointer; pointer-events:auto; }
+  .btn.alt{ background:linear-gradient(#2bd4a0,#17a07a); color:#042a20; }
+  .btn:active{ transform:scale(.96); }
+  .muted{ color:#8fa6c0; font-size:13px; margin-top:12px; max-width:360px; }
+  .hidden{ display:none !important; }
+  .best{ color:#ffd23f; font-weight:800; }
+  #err{ color:#ff8a8a; }
+  .modebar{ display:flex; gap:10px; margin-top:4px; }
+</style>
+</head>
+<body>
+  <canvas id="game"></canvas>
+  <video id="video" playsinline muted></video>
+  <div id="hud" class="hidden"><span class="dist">0 m</span> &nbsp; <span class="coins">🪙 0</span></div>
+
+  <div id="start" class="screen">
+    <h1>NEURAL SURF</h1>
+    <p>Corrida sem fim <b>controlada pelas suas mãos</b> na câmera. 🖐️</p>
+    <p><b>Mova a mão</b> esquerda / centro / direita → troca de pista<br>
+       <b>Levante a mão rápido</b> ⬆️ → pula &nbsp;•&nbsp; <b>Feche o punho</b> ✊ → rola</p>
+    <button class="btn" id="startCam">🖐️ JOGAR COM AS MÃOS</button>
+    <button class="btn alt" id="startTouch">👆 Jogar com toque/setas</button>
+    <p class="muted">Precisa permitir a <b>câmera</b>. Tudo roda no seu aparelho — nada é enviado pra fora.</p>
+  </div>
+
+  <div id="over" class="screen hidden">
+    <h1>CAIU!</h1>
+    <div class="big">💥</div>
+    <p><span class="finalDist">0 m</span> &nbsp;•&nbsp; <span class="coins finalCoins">🪙 0</span></p>
+    <p class="best">Recorde: <span class="bestDist">0 m</span></p>
+    <button class="btn" id="again">↻ JOGAR DE NOVO</button>
+  </div>
+
+<script type="module">
+import { FilesetResolver, HandLandmarker } from './vendor/vision_bundle.mjs';
+
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const video = document.getElementById('video');
+let W=0, H=0, DPR=1;
+function resize(){
+  DPR = Math.min(2, window.devicePixelRatio||1);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = Math.floor(W*DPR); cv.height = Math.floor(H*DPR);
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+}
+window.addEventListener('resize', resize); resize();
+
+// ---------- áudio ----------
+let actx;
+function beep(freq,dur,type,vol){ try{
+  if(!actx) actx=new (window.AudioContext||window.webkitAudioContext)();
+  const o=actx.createOscillator(), g=actx.createGain();
+  o.type=type||'square'; o.frequency.value=freq;
+  g.gain.setValueAtTime(vol||0.08, actx.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.0001, actx.currentTime+(dur||0.12));
+  o.connect(g); g.connect(actx.destination); o.start(); o.stop(actx.currentTime+(dur||0.12));
+}catch(e){} }
+
+// ---------- estado ----------
+const LANES=[-1,0,1], CAM=3.2, ZFAR=24;
+let state='menu', player, ents, speed, dist, coins, spawnAcc, best, useHands=false;
+best = parseInt(localStorage.getItem('neurosurf_best')||'0',10);
+
+function reset(){
+  player={ x:0, lane:0, y:0, vy:0, state:'run', rollT:0, step:0 };
+  ents=[]; speed=9; dist=0; coins=0; spawnAcc=6;
+}
+
+// ---------- projeção ----------
+const tOf=z=>CAM/(CAM+Math.max(0,z));
+const horizonY=()=>H*0.34, groundY=()=>H*0.94;
+const laneScreenX=(lx,t)=>W/2 + lx*(W*0.26)*t;
+const screenYground=t=>horizonY()+(groundY()-horizonY())*t;
+
+// ---------- spawn ----------
+function spawnRow(){
+  const idx=[0,1,2], nBlock=Math.random()<0.45?2:1, blocked=[];
+  while(blocked.length<nBlock){ const i=idx[(Math.random()*3)|0]; if(!blocked.includes(i)) blocked.push(i); }
+  const types=['low','high','train'];
+  for(const i of blocked){ const ty=types[(Math.random()*3)|0]; ents.push({kind:'obs',type:ty,lane:LANES[i],z:ZFAR,done:false}); }
+  const free=[0,1,2].filter(i=>!blocked.includes(i));
+  if(free.length){ const fl=free[(Math.random()*free.length)|0]; const nC=3+((Math.random()*3)|0);
+    for(let k=0;k<nC;k++) ents.push({kind:'coin',lane:LANES[fl],z:ZFAR+k*1.6,done:false}); }
+}
+
+// ---------- ações ----------
+let actionFlash='', actionFlashT=0;
+function setLane(l){ l=Math.max(-1,Math.min(1,l)); if(l!==player.lane){ player.lane=l; beep(420,0.05,'sine',0.05); } }
+function doJump(){ if(state!=='playing'||player.state!=='run') return; player.state='jump'; player.vy=2.9; beep(720,0.12,'square',0.06); actionFlash='PULA'; actionFlashT=0.5; }
+function doRoll(){ if(state!=='playing'||player.state==='jump') return; player.state='roll'; player.rollT=0.6; beep(240,0.12,'sawtooth',0.06); actionFlash='ROLA'; actionFlashT=0.5; }
+function move(dir){ if(state!=='playing') return;
+  if(dir==='left') setLane(player.lane-1);
+  else if(dir==='right') setLane(player.lane+1);
+  else if(dir==='up') doJump();
+  else if(dir==='down') doRoll();
+}
+
+// teclado + toque (fallback sempre ativo)
+window.addEventListener('keydown',e=>{ const k=e.key;
+  if(k==='ArrowLeft')move('left'); else if(k==='ArrowRight')move('right');
+  else if(k==='ArrowUp'||k===' ')move('up'); else if(k==='ArrowDown')move('down'); });
+let tx=0,ty=0;
+cv.addEventListener('touchstart',e=>{const t=e.changedTouches[0];tx=t.clientX;ty=t.clientY;},{passive:true});
+cv.addEventListener('touchend',e=>{const t=e.changedTouches[0];const dx=t.clientX-tx,dy=t.clientY-ty,ax=Math.abs(dx),ay=Math.abs(dy);
+  if(ax<24&&ay<24)return; if(ax>ay)move(dx>0?'right':'left'); else move(dy>0?'down':'up');},{passive:true});
+
+// ---------- hand tracking ----------
+let landmarker=null, lastVideoTime=-1, lastHands=[];
+let hx=0.5, hy=0.5, hvy=0, prevHy=0.5, prevHandT=0;
+let fistDeb=0, jumpDeb=0, laneHold=0, pendingLane=0;
+const HC=[[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+
+async function startCamera(){
+  const stream = await navigator.mediaDevices.getUserMedia({ video:{facingMode:'user',width:{ideal:1280},height:{ideal:720}}, audio:false });
+  video.srcObject=stream; await video.play();
+  await new Promise(r=>{ if(video.videoWidth) r(); else video.onloadedmetadata=r; });
+  const fileset = await FilesetResolver.forVisionTasks('./vendor/wasm');
+  const opts=d=>({ baseOptions:{modelAssetPath:'./vendor/hand_landmarker.task',delegate:d},
+    runningMode:'VIDEO', numHands:1, minHandDetectionConfidence:0.5, minHandPresenceConfidence:0.5, minTrackingConfidence:0.5 });
+  try{ landmarker=await HandLandmarker.createFromOptions(fileset,opts('GPU')); }
+  catch(e){ landmarker=await HandLandmarker.createFromOptions(fileset,opts('CPU')); }
+}
+
+function readHands(now){
+  if(!landmarker) return;
+  if(video.currentTime!==lastVideoTime){
+    lastVideoTime=video.currentTime;
+    try{ const res=landmarker.detectForVideo(video, now); lastHands=res.landmarks||[]; }catch(e){}
+  }
+  if(!lastHands.length){ hvy=0; return; }
+  const lm=lastHands[0];
+  // mão espelhada: mover a mão p/ a direita do usuário = direita na tela
+  const rawx = 1 - lm[0].x, rawy = lm[0].y;
+  hx += (rawx-hx)*0.5; hy += (rawy-hy)*0.5;
+  const dt = prevHandT? Math.max(0.001,(now-prevHandT)/1000):0.016; prevHandT=now;
+  hvy = (hy-prevHy)/dt; prevHy=hy;
+  // punho: pontas perto do pulso
+  let folded=0;
+  for(const[tip,pip] of [[8,6],[12,10],[16,14],[20,18]]){
+    const dt1=Math.hypot(lm[tip].x-lm[0].x,lm[tip].y-lm[0].y);
+    const dp1=Math.hypot(lm[pip].x-lm[0].x,lm[pip].y-lm[0].y);
+    if(dt1<dp1*1.05) folded++;
+  }
+  const fist = folded>=3;
+  const t=now;
+  if(state==='playing'){
+    // pista por posição (com zona morta/histerese)
+    let zl = hx<0.40?-1 : hx>0.60?1 : 0;
+    if(zl!==pendingLane){ pendingLane=zl; laneHold=t; }
+    else if(t-laneHold>60) setLane(zl);
+    // pular: estímulo p/ cima
+    if(hvy < -1.7 && t-jumpDeb>380){ jumpDeb=t; doJump(); }
+    // rolar: punho
+    if(fist && t-fistDeb>600){ fistDeb=t; doRoll(); }
+  }
+}
+
+// ---------- loop ----------
+let last=0;
+function frame(ts){
+  try{
+    const dt = last? Math.min(0.04,(ts-last)/1000):0.016; last=ts;
+    if(useHands) readHands(ts);
+    if(state==='playing') update(dt);
+    render();
+  }catch(e){ console.log('frame err', e && e.message); }
+  requestAnimationFrame(frame);
+}
+reset();                 // estado inicial (cena de fundo atrás do menu)
+requestAnimationFrame(frame);
+
+function update(dt){
+  speed += dt*0.35; dist += speed*dt;
+  player.x += (player.lane-player.x)*Math.min(1,dt*12);
+  if(player.state==='jump'){ player.vy-=7.5*dt; player.y+=player.vy*dt; if(player.y<=0){player.y=0;player.vy=0;player.state='run';} }
+  if(player.state==='roll'){ player.rollT-=dt; if(player.rollT<=0) player.state='run'; }
+  player.step += speed*dt;
+  if(actionFlashT>0) actionFlashT-=dt;
+  for(const e of ents) e.z -= speed*dt;
+  for(const e of ents){
+    if(e.done) continue;
+    if(e.z<0.35){
+      const same = Math.round(player.x)===e.lane;
+      if(e.kind==='coin'){
+        if(same && Math.abs(player.y)<1.2){ coins++; e.done=true; beep(1000,0.08,'triangle',0.06); }
+        else if(e.z<-0.6) e.done=true;
+      } else {
+        if(same){ let safe=false;
+          if(e.type==='low' && player.state==='jump' && player.y>0.4) safe=true;
+          if(e.type==='high' && player.state==='roll') safe=true;
+          if(!safe){ gameOver(); return; } else e.done=true;
+        }
+        if(e.z<-0.6) e.done=true;
+      }
+    }
+  }
+  ents = ents.filter(e=> e.z>-1.2 && !e.done);
+  spawnAcc -= speed*dt;
+  if(spawnAcc<=0){ spawnRow(); spawnAcc=Math.max(4.5, 7.5 - dist*0.002); }
+  hud.querySelector('.dist').textContent=Math.floor(dist)+' m';
+  hud.querySelector('.coins').textContent='🪙 '+coins;
+}
+
+function gameOver(){
+  state='over'; beep(160,0.4,'sawtooth',0.09);
+  if(dist>best){ best=Math.floor(dist); localStorage.setItem('neurosurf_best',best); }
+  over.querySelector('.finalDist').textContent=Math.floor(dist)+' m';
+  over.querySelector('.finalCoins').textContent='🪙 '+coins;
+  over.querySelector('.bestDist').textContent=best+' m';
+  hud.classList.add('hidden'); over.classList.remove('hidden');
+}
+
+// ---------- render ----------
+function render(){
+  const g=ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#141d44'); g.addColorStop(.45,'#33459a'); g.addColorStop(.55,'#6f9edd'); g.addColorStop(1,'#bfe3ff');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='rgba(255,236,170,.9)'; ctx.beginPath(); ctx.arc(W*.5,horizonY()*.8,Math.min(W,H)*.08,0,7); ctx.fill();
+  drawGround();
+  const sorted=ents.slice().sort((a,b)=>b.z-a.z);
+  for(const e of sorted) drawEnt(e);
+  drawPlayer();
+  if(useHands) drawCamPanel();
+  if(actionFlashT>0 && state==='playing'){
+    ctx.globalAlpha=Math.min(1,actionFlashT*2); ctx.fillStyle=actionFlash==='PULA'?'#8affc1':'#ffd23f';
+    ctx.font='900 '+(44)+'px Arial'; ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(actionFlash, W/2, H*0.5); ctx.globalAlpha=1;
+  }
+}
+
+function drawGround(){
+  const hy2=horizonY(), gy=groundY();
+  ctx.fillStyle='#2f9e54'; ctx.fillRect(0,hy2,W,gy-hy2);
+  ctx.fillStyle='#1f6e3b'; ctx.fillRect(0,gy,W,H-gy);
+  const tN=1,tF=tOf(ZFAR*0.7);
+  const xLn=laneScreenX(-1.6,tN),xRn=laneScreenX(1.6,tN),xLf=laneScreenX(-1.6,tF),xRf=laneScreenX(1.6,tF);
+  const yN=screenYground(tN),yF=screenYground(tF);
+  ctx.fillStyle='#5a657a'; ctx.beginPath(); ctx.moveTo(xLn,yN); ctx.lineTo(xRn,yN); ctx.lineTo(xRf,yF); ctx.lineTo(xLf,yF); ctx.closePath(); ctx.fill();
+  for(const lx of [-0.5,0.5]){ ctx.strokeStyle='rgba(255,255,255,.5)'; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.moveTo(laneScreenX(lx,tN),screenYground(tN)); ctx.lineTo(laneScreenX(lx,tF),screenYground(tF)); ctx.stroke(); }
+  const off=(player?player.step:0)%2;
+  for(let z=0;z<ZFAR*0.7;z+=2){ const zz=z-off; if(zz<0)continue;
+    const t1=tOf(zz),t2=tOf(zz+1), w1=(W*0.012)*t1,w2=(W*0.012)*t2;
+    const x=laneScreenX(0,t1),x2=laneScreenX(0,t2),y1=screenYground(t1),y2=screenYground(t2);
+    ctx.fillStyle='rgba(255,220,90,.85)'; ctx.beginPath(); ctx.moveTo(x-w1,y1); ctx.lineTo(x+w1,y1); ctx.lineTo(x2+w2,y2); ctx.lineTo(x2-w2,y2); ctx.closePath(); ctx.fill(); }
+}
+
+function rrfill(x,y,w,h,r){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); ctx.fill(); }
+function rr(x,y,w,h,r,fill){ ctx.fillStyle=fill; rrfill(x,y,w,h,r); }
+function hazard(x,y,w,h,s){ ctx.save(); ctx.beginPath(); ctx.rect(x,y,w,h); ctx.clip(); ctx.fillStyle='rgba(0,0,0,.55)';
+  for(let i=-h;i<w+h;i+=22*s){ ctx.beginPath(); ctx.moveTo(x+i,y); ctx.lineTo(x+i+11*s,y); ctx.lineTo(x+i+11*s-h,y+h); ctx.lineTo(x+i-h,y+h); ctx.closePath(); ctx.fill(); } ctx.restore(); }
+function label(x,y,txt,s,col){ if(s<0.5)return; ctx.fillStyle=col; ctx.font='bold '+(16*s)+'px Arial'; ctx.textAlign='center'; ctx.textBaseline='bottom'; ctx.fillText(txt,x,y); }
+
+function drawEnt(e){
+  const t=tOf(e.z); if(e.z<-1) return;
+  const x=laneScreenX(e.lane,t), yb=screenYground(t), s=t;
+  if(e.kind==='coin'){ const r=16*s*1.3, yy=yb-42*s-Math.sin((player?player.step:0)*3+e.z)*4*s;
+    ctx.fillStyle='#ffd23f'; ctx.strokeStyle='#c98f12'; ctx.lineWidth=3*s;
+    ctx.beginPath(); ctx.ellipse(x,yy,r*0.7,r,0,0,7); ctx.fill(); ctx.stroke();
+    ctx.fillStyle='#b9790c'; ctx.font='bold '+(r*1.1)+'px Arial'; ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText('$',x,yy+1); return; }
+  ctx.fillStyle='rgba(0,0,0,.25)'; ctx.beginPath(); ctx.ellipse(x,yb,46*s,14*s,0,0,7); ctx.fill();
+  if(e.type==='train'){ const w=92*s,h=150*s; rr(x-w/2,yb-h,w,h,10*s,'#e5484d');
+    ctx.fillStyle='rgba(255,255,255,.85)'; rrfill(x-w/2+8*s,yb-h+14*s,w-16*s,34*s,6*s); ctx.fillStyle='#8a1f22'; rrfill(x-w/2,yb-18*s,w,18*s,4*s);
+  } else if(e.type==='low'){ const w=100*s,h=46*s; rr(x-w/2,yb-h,w,h,8*s,'#ff9f1c'); hazard(x-w/2,yb-h,w,h,s); label(x,yb-h-14*s,'PULE',s,'#ffd23f');
+  } else { const w=104*s,h=36*s,gap=70*s; rr(x-w/2,yb-gap-h,w,h,8*s,'#4d96ff'); hazard(x-w/2,yb-gap-h,w,h,s);
+    ctx.fillStyle='#2b5fae'; ctx.fillRect(x-w/2,yb-gap-h,7*s,gap+h); ctx.fillRect(x+w/2-7*s,yb-gap-h,7*s,gap+h); label(x,yb-gap-h-14*s,'ROLE',s,'#9fd0ff'); }
+}
+
+function drawPlayer(){
+  const x=laneScreenX(player.x,1), baseY=screenYground(1), y=baseY-player.y*60;
+  const rolling=player.state==='roll';
+  const sh=1-Math.min(0.6,player.y*0.5);
+  ctx.fillStyle='rgba(0,0,0,.3)'; ctx.beginPath(); ctx.ellipse(x,baseY,40*sh,13*sh,0,0,7); ctx.fill();
+  const bob=Math.sin(player.step*6)*4, bodyH=rolling?36:58, bodyW=rolling?70:46;
+  const cy=y-bodyH/2-(rolling?6:14)+(rolling?0:bob*0.2);
+  if(!rolling){ ctx.strokeStyle='#19324f'; ctx.lineWidth=11; ctx.lineCap='round'; const sw=Math.sin(player.step*10)*14;
+    ctx.beginPath(); ctx.moveTo(x-8,y-30); ctx.lineTo(x-8+sw*0.5,y-2); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x+8,y-30); ctx.lineTo(x+8-sw*0.5,y-2); ctx.stroke(); }
+  rr(x-bodyW/2,cy-bodyH/2,bodyW,bodyH,16,'#2bd4a0');
+  ctx.fillStyle='#1b9c77'; rrfill(x-bodyW/2+6,cy-bodyH/2+8,12,bodyH-18,6);
+  if(!rolling){ ctx.strokeStyle='#2bd4a0'; ctx.lineWidth=10; ctx.lineCap='round'; const aw=Math.sin(player.step*10)*16;
+    ctx.beginPath(); ctx.moveTo(x-bodyW/2+4,cy-6); ctx.lineTo(x-bodyW/2-6,cy-6+aw*0.4); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x+bodyW/2-4,cy-6); ctx.lineTo(x+bodyW/2+6,cy-6-aw*0.4); ctx.stroke(); }
+  const hy3=rolling?cy:cy-bodyH/2-20;
+  ctx.fillStyle='#ffd9b3'; ctx.beginPath(); ctx.arc(x,hy3,20,0,7); ctx.fill();
+  ctx.fillStyle='#ff5d73'; ctx.beginPath(); ctx.arc(x,hy3-3,20,Math.PI,0); ctx.fill(); ctx.fillRect(x-20,hy3-5,34,6);
+  ctx.fillStyle='#143b2e'; ctx.beginPath(); ctx.arc(x+6,hy3+2,3,0,7); ctx.fill();
+}
+
+// ---------- painel da câmera + esqueleto (estilo NEURAL//CONTROL) ----------
+function drawCamPanel(){
+  const pw=Math.min(190, W*0.34), ph=pw*0.5625, px=W-pw-10, py=10;
+  ctx.save();
+  ctx.fillStyle='rgba(4,8,20,.72)'; rrfill(px-6,py-6,pw+12,ph+42,10);
+  // vídeo espelhado
+  if(video.videoWidth){ ctx.save(); ctx.beginPath(); ctx.rect(px,py,pw,ph); ctx.clip();
+    ctx.translate(px+pw,py); ctx.scale(-1,1); ctx.globalAlpha=0.9; ctx.drawImage(video,0,0,pw,ph); ctx.globalAlpha=1; ctx.restore(); }
+  ctx.strokeStyle='rgba(54,223,255,.6)'; ctx.lineWidth=1.5; ctx.strokeRect(px,py,pw,ph);
+  // esqueleto
+  for(const lm of lastHands){
+    ctx.strokeStyle='rgba(255,59,87,.95)'; ctx.lineWidth=2.5; ctx.lineCap='round';
+    for(const [a,b] of HC){ ctx.beginPath();
+      ctx.moveTo(px+(1-lm[a].x)*pw, py+lm[a].y*ph); ctx.lineTo(px+(1-lm[b].x)*pw, py+lm[b].y*ph); ctx.stroke(); }
+    ctx.fillStyle='#8affc1'; for(const p of lm){ ctx.beginPath(); ctx.arc(px+(1-p.x)*pw, py+p.y*ph, 2.6, 0, 7); ctx.fill(); }
+  }
+  // telemetria
+  ctx.fillStyle='#8fe6ff'; ctx.font='bold 10px monospace'; ctx.textAlign='left'; ctx.textBaseline='top';
+  const laneTxt = ['ESQ','MEIO','DIR'][player?player.lane+1:1];
+  ctx.fillText('MAO '+(lastHands.length?'OK':'--')+'  PISTA '+laneTxt, px+3, py+ph+5);
+  ctx.fillText('levanta=PULA  punho=ROLA', px+3, py+ph+19);
+  ctx.restore();
+}
+
+// ---------- telas ----------
+const hud=document.getElementById('hud'), start=document.getElementById('start'), over=document.getElementById('over');
+const errBox=()=>{ let e=document.getElementById('err'); return e; };
+function begin(){ reset(); state='playing'; last=0; actionFlashT=0;
+  start.classList.add('hidden'); over.classList.add('hidden'); hud.classList.remove('hidden');
+  if(actx&&actx.state==='suspended') actx.resume(); else beep(500,0.01,'sine',0.001); }
+
+document.getElementById('startCam').addEventListener('click', async (ev)=>{
+  const btn=ev.currentTarget; btn.textContent='Ligando câmera...'; btn.disabled=true;
+  try{ if(!landmarker) await startCamera(); useHands=true; begin(); }
+  catch(e){ btn.disabled=false; btn.textContent='🖐️ JOGAR COM AS MÃOS';
+    start.querySelector('.muted').innerHTML='<span id="err">Não consegui a câmera: '+(e&&e.message?e.message:e)+'<br>Permita a câmera e tente, ou jogue com toque/setas.</span>'; }
+});
+document.getElementById('startTouch').addEventListener('click', ()=>{ useHands=false; begin(); });
+document.getElementById('again').addEventListener('click', begin);
+over.querySelector('.bestDist').textContent=best+' m';
+</script>
+</body>
+</html>

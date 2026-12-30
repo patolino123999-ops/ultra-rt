@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>Ultra RT — Mãos no Ar (instrumento)</title>
+<link rel="icon" href="../icone.png" />
+<style>
+  :root{ --neon:#46ff82; --green:#3cf078; }
+  *{ box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body{ margin:0; height:100%; background:#02060a; overflow:hidden;
+    font-family:"Courier New",monospace; color:var(--neon); }
+  #stage{ position:fixed; inset:0; }
+  video{ position:absolute; inset:0; width:100%; height:100%; object-fit:cover;
+    transform:scaleX(-1); }
+  canvas{ position:absolute; inset:0; width:100%; height:100%; }
+  /* tela inicial */
+  #start{ position:fixed; inset:0; background:radial-gradient(800px 500px at 50% 20%, #0d2616, #02060a 70%);
+    display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; padding:24px; z-index:5; }
+  #start h1{ color:#eafff0; font-size:30px; margin:0 0 6px; text-shadow:0 0 16px rgba(70,255,130,.6); }
+  #start p{ color:#9fe6b8; max-width:360px; line-height:1.5; font-size:15px; }
+  .k{ color:#fff; }
+  #go{ margin-top:22px; padding:18px 30px; font-size:20px; font-weight:bold; font-family:inherit;
+    color:#071a0e; background:linear-gradient(#5dffa0,#30d070); border:none; border-radius:16px;
+    box-shadow:0 0 26px rgba(70,255,130,.5); cursor:pointer; }
+  #go:active{ transform:scale(.97); }
+  #msg{ margin-top:16px; color:#8fd6a8; font-size:13px; min-height:18px; }
+  #err{ color:#ff7a7a; }
+  #hint{ position:fixed; left:0; right:0; bottom:14px; text-align:center; color:#7fe0a0;
+    font-size:12px; z-index:3; text-shadow:0 0 8px #000; pointer-events:none; }
+  #badge{ position:fixed; top:10px; left:12px; z-index:3; color:#8fe8ad; font-size:12px;
+    letter-spacing:1px; text-shadow:0 0 8px #000; pointer-events:none; }
+</style>
+</head>
+<body>
+  <div id="stage">
+    <video id="cam" playsinline autoplay muted></video>
+    <canvas id="cv"></canvas>
+  </div>
+  <div id="badge">&gt; ULTRA RT · MÃOS NO AR</div>
+  <div id="hint">Belisque e sacuda os dedos para tocar as cordas de luz • toque na tela para parar/voltar</div>
+
+  <div id="start">
+    <h1>MÃOS NO AR 🎸</h1>
+    <p>Um instrumento que você toca <span class="k">sem encostar em nada</span>.
+       A câmera acha as suas mãos e, quando você <span class="k">sacode os dedos</span> em cima de uma
+       corda de luz, ela toca uma nota.</p>
+    <p>Fica melhor com <span class="k">boa luz</span> e a mão aberta na frente da câmera da frente.</p>
+    <button id="go">LIGAR A CÂMERA</button>
+    <div id="msg"></div>
+  </div>
+
+<script type="module">
+import { FilesetResolver, HandLandmarker } from './vendor/vision_bundle.mjs';
+
+const video = document.getElementById('cam');
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const startEl = document.getElementById('start');
+const goBtn = document.getElementById('go');
+const msg = document.getElementById('msg');
+
+const CONN = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const TIPS = [4,8,12,16,20];
+const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+// escala pentatônica (soa sempre bem): C3 D3 E3 G3 A3 C4 D4 E4 G4 A4
+const SEMIS = [-9,-7,-5,-2,0,3,5,7,10,12];
+function midiToFreq(m){ return 440 * Math.pow(2,(m-69)/12); }
+function noteName(m){ return NOTE_NAMES[((m%12)+12)%12] + (Math.floor(m/12)-1); }
+
+let audio, master, delay;
+let landmarker = null;
+let running = false;
+let W = 0, H = 0;
+let strings = [];
+let hud = { hands:0, points:0, strings:0, fps:0 };
+let log = [];
+let lastVideoTime = -1;
+let fpsEMA = 0, lastFrame = performance.now();
+
+// pontas rastreadas (até 2 mãos x 5 dedos), guarda posição/tempo anteriores
+const tips = new Map();
+
+function buildStrings(){
+  strings = [];
+  const n = SEMIS.length;
+  const base = 48; // C3
+  for (let i=0;i<n;i++){
+    const frac = (i+1)/(n+1);
+    const midi = base + SEMIS[i];
+    strings.push({ y: frac, midi, freq: midiToFreq(midi), name: noteName(midi),
+                   amp:0, phase:Math.random()*6.28, hue: 130 + i*14, lastHit:0 });
+  }
+  hud.strings = n;
+}
+
+function resize(){
+  W = cv.width = Math.round(video.videoWidth || window.innerWidth);
+  H = cv.height = Math.round(video.videoHeight || window.innerHeight);
+}
+
+function initAudio(){
+  audio = new (window.AudioContext || window.webkitAudioContext)();
+  master = audio.createGain(); master.gain.value = 0.9; master.connect(audio.destination);
+  delay = audio.createDelay(0.6); delay.delayTime.value = 0.23;
+  const fb = audio.createGain(); fb.gain.value = 0.28;
+  const wet = audio.createGain(); wet.gain.value = 0.35;
+  delay.connect(fb); fb.connect(delay); delay.connect(wet); wet.connect(master);
+  master._wet = delay;
+}
+
+function pluck(freq, vel){
+  if(!audio) return;
+  const t = audio.currentTime;
+  const g = audio.createGain();
+  const v = Math.max(0.08, Math.min(1, vel));
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(0.9*v, t+0.006);
+  g.gain.exponentialRampToValueAtTime(0.0008, t+1.4);
+  const lp = audio.createBiquadFilter(); lp.type='lowpass';
+  lp.frequency.setValueAtTime(Math.min(9000, freq*8), t);
+  lp.frequency.exponentialRampToValueAtTime(Math.max(400,freq*2), t+0.9);
+  const o1 = audio.createOscillator(); o1.type='triangle'; o1.frequency.value=freq;
+  const o2 = audio.createOscillator(); o2.type='sine'; o2.frequency.value=freq*2.01;
+  const o2g = audio.createGain(); o2g.gain.value=0.35;
+  o1.connect(lp); o2.connect(o2g); o2g.connect(lp); lp.connect(g);
+  g.connect(master); if(master._wet) g.connect(master._wet);
+  o1.start(t); o2.start(t); o1.stop(t+1.5); o2.stop(t+1.5);
+  o1.onended = ()=>{ try{g.disconnect();lp.disconnect();}catch(e){} };
+}
+
+function addLog(s){ log.unshift(s); if(log.length>7) log.pop(); }
+
+async function start(){
+  try{
+    msg.textContent = 'Pedindo a câmera...';
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'user', width:{ideal:1280}, height:{ideal:720} }, audio:false });
+    video.srcObject = stream;
+    await video.play();
+    await new Promise(r=>{ if(video.videoWidth) r(); else video.onloadedmetadata = r; });
+
+    msg.textContent = 'Carregando o rastreador de mãos... (pode levar alguns segundos)';
+    const fileset = await FilesetResolver.forVisionTasks('./vendor/wasm');
+    const opts = (delegate)=>({
+      baseOptions: { modelAssetPath: './vendor/hand_landmarker.task', delegate },
+      runningMode: 'VIDEO', numHands: 2, minHandDetectionConfidence:0.5,
+      minHandPresenceConfidence:0.5, minTrackingConfidence:0.5 });
+    try{
+      landmarker = await HandLandmarker.createFromOptions(fileset, opts('GPU'));
+    }catch(e){
+      msg.textContent = 'Carregando (modo compatível)...';
+      landmarker = await HandLandmarker.createFromOptions(fileset, opts('CPU'));
+    }
+
+    initAudio();
+    try{ await audio.resume(); }catch(e){}
+    buildStrings();
+    resize();
+    running = true;
+    startEl.style.display = 'none';
+    requestAnimationFrame(loop);
+  }catch(e){
+    msg.innerHTML = '<span id="err">Não consegui ligar: '+(e && e.message ? e.message : e)+
+      '<br>No celular, permita a <b>câmera</b> para este site e tente de novo.</span>';
+  }
+}
+
+function mx(x){ return (1 - x) * W; }   // espelha para bater com a imagem espelhada
+function my(y){ return y * H; }
+
+function hitStrings(px, py, prevY, speed, id){
+  for(const s of strings){
+    const sy = s.y * H;
+    const crossed = (prevY - sy) * (py - sy) <= 0 && Math.abs(py-prevY) < H*0.5;
+    if(crossed && speed > 1100){
+      const now = performance.now();
+      if(now - s.lastHit < 110) continue;
+      s.lastHit = now;
+      s.amp = Math.min(26, 8 + speed/260);
+      s.phase = 0;
+      pluck(s.freq, 0.25 + Math.min(0.75, speed/4200));
+      addLog('flick '+Math.round(speed)+' px/s  → play '+s.name);
+    }
+  }
+}
+
+function loop(){
+  if(!running) return;
+  const now = performance.now();
+  const dt = Math.max(1, now - lastFrame); lastFrame = now;
+  fpsEMA = fpsEMA ? fpsEMA*0.9 + (1000/dt)*0.1 : 1000/dt;
+  hud.fps = Math.round(fpsEMA);
+
+  if(video.videoWidth && (W!==video.videoWidth || H!==video.videoHeight)) resize();
+  ctx.clearRect(0,0,W,H);
+
+  let hands = [];
+  if(landmarker && video.currentTime !== lastVideoTime){
+    lastVideoTime = video.currentTime;
+    try{ const res = landmarker.detectForVideo(video, now); hands = res.landmarks || []; }catch(e){}
+    window._lastHands = hands;
+  } else {
+    hands = window._lastHands || [];
+  }
+  hud.hands = hands.length; hud.points = hands.length*21;
+
+  // cordas (atrás das mãos)
+  drawStrings();
+
+  // mãos + detecção de flick
+  const seen = new Set();
+  hands.forEach((lm, hi)=>{
+    drawHand(lm);
+    for(const ti of TIPS){
+      const id = hi+'-'+ti;
+      seen.add(id);
+      const px = mx(lm[ti].x), py = my(lm[ti].y);
+      const prev = tips.get(id);
+      if(prev){
+        const dist = Math.hypot(px-prev.x, py-prev.y);
+        const speed = dist / ((now-prev.t)/1000);
+        hitStrings(px, py, prev.y, speed, id);
+      }
+      tips.set(id, { x:px, y:py, t:now });
+    }
+    // marca a ponta do indicador
+    const ix = mx(lm[8].x), iy = my(lm[8].y);
+    ctx.beginPath(); ctx.arc(ix, iy, 9, 0, 6.283);
+    ctx.fillStyle='rgba(120,255,160,.9)'; ctx.fill();
+  });
+  for(const id of [...tips.keys()]) if(!seen.has(id)) tips.delete(id);
+
+  drawHUD();
+  requestAnimationFrame(loop);
+}
+
+function drawStrings(){
+  for(const s of strings){
+    const y = s.y * H;
+    s.amp *= 0.90; s.phase += 0.6;
+    const col = 'hsl('+s.hue+',100%,65%)';
+    ctx.save();
+    ctx.shadowBlur = 16; ctx.shadowColor = col;
+    ctx.strokeStyle = col; ctx.lineWidth = s.amp>1?3:2; ctx.globalAlpha = s.amp>1?1:0.5;
+    ctx.beginPath();
+    const seg = 26;
+    for(let i=0;i<=seg;i++){
+      const x = i/seg*W;
+      const env = Math.sin(i/seg*Math.PI);
+      const yy = y + Math.sin(i/seg*Math.PI*3 + s.phase) * s.amp * env;
+      i?ctx.lineTo(x,yy):ctx.moveTo(x,yy);
+    }
+    ctx.stroke();
+    ctx.restore();
+    // nome da nota
+    ctx.fillStyle = col; ctx.globalAlpha=0.9; ctx.font='bold 13px Courier New';
+    ctx.fillText(s.name, 8, y-4); ctx.globalAlpha=1;
+  }
+}
+
+function drawHand(lm){
+  ctx.save();
+  ctx.lineWidth = 3; ctx.strokeStyle='rgba(255,60,60,.95)'; ctx.shadowBlur=6; ctx.shadowColor='rgba(255,60,60,.6)';
+  for(const [a,b] of CONN){
+    ctx.beginPath(); ctx.moveTo(mx(lm[a].x),my(lm[a].y)); ctx.lineTo(mx(lm[b].x),my(lm[b].y)); ctx.stroke();
+  }
+  ctx.shadowBlur=0;
+  for(let i=0;i<lm.length;i++){
+    ctx.beginPath(); ctx.arc(mx(lm[i].x),my(lm[i].y), i%4===0?5:4, 0, 6.283);
+    ctx.fillStyle = TIPS.includes(i)?'#9dff6a':'#48e46a'; ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawHUD(){
+  const pad=10, x=10, y=10, w=Math.min(300, W*0.6);
+  const lines = log.length;
+  const h = 70 + lines*15;
+  ctx.save();
+  ctx.globalAlpha=0.82; ctx.fillStyle='#03120a';
+  ctx.fillRect(x,y,w,h);
+  ctx.globalAlpha=1; ctx.strokeStyle='rgba(70,255,130,.5)'; ctx.lineWidth=1; ctx.strokeRect(x+.5,y+.5,w,h);
+  ctx.fillStyle='#46ff82'; ctx.font='bold 12px Courier New';
+  ctx.fillText('live tracking', x+8, y+16);
+  ctx.textAlign='right'; ctx.fillText(hud.fps+' fps', x+w-8, y+16); ctx.textAlign='left';
+  ctx.fillStyle='#bfeccd';
+  ctx.fillText('hands '+hud.hands+'   points '+hud.points+'   strings '+hud.strings, x+8, y+34);
+  ctx.fillStyle='#7fe0a0';
+  for(let i=0;i<lines;i++) ctx.fillText('> '+log[i], x+8, y+52+i*15);
+  ctx.restore();
+}
+
+function stopAll(){
+  running=false;
+  try{ (video.srcObject?.getTracks()||[]).forEach(t=>t.stop()); }catch(e){}
+  try{ audio && audio.suspend(); }catch(e){}
+  startEl.style.display='flex';
+  msg.textContent='Pausado. Toque em LIGAR A CÂMERA para voltar.';
+}
+
+goBtn.addEventListener('click', start);
+cv.addEventListener('click', ()=>{ if(running) stopAll(); });
+window.addEventListener('resize', ()=>{ if(video.videoWidth) resize(); });
+</script>
+</body>
+</html>
